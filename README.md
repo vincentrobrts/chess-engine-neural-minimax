@@ -1,97 +1,155 @@
 # Chess Engine v2
 
-A playable Python chess engine and a controlled experiment in alpha-beta search. Can a self-trained PyTorch policy help the engine find good moves faster than classical move ordering?
+**Python · PyTorch · Pygame · Alpha-Beta Search**
 
-![Pygame after 1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5, with White's knight selected](assets/gameplay.png)
+A chess engine I built to explore the intersection of traditional search algorithms and machine learning. I wanted to see whether a neural network trained to predict strong chess moves could improve the efficiency of classical alpha-beta search.
+
+The project includes a playable chess interface, a custom-trained neural network, several search optimizations, and a benchmarking framework for comparing different approaches.
+
+![Chess Engine Gameplay](assets/gameplay.png)
+
+## Features
+
+- **Chess AI:** Iterative-deepening minimax with alpha-beta pruning, transposition tables, quiescence search, and move-ordering heuristics.
+- **Neural Network:** A 2.25-million-parameter residual CNN trained on 250,000 Stockfish-evaluated chess positions using PyTorch.
+- **Multiple AI Strategies:** Seven configurable move-ordering strategies, including classical, neural-assisted, and hybrid approaches.
+- **Playable Interface:** A Pygame chess application with an opening book, chess clocks, move history, and multiple difficulty modes.
+- **Performance Evaluation:** Automated benchmarks, 220 simulated engine games, and 37 regression tests.
+
+## Performance
+
+One of the main goals was to determine whether neural-assisted move ordering could outperform traditional chess search heuristics.
+
+I compared several strategies using the same evaluation function, search depth, and benchmark positions.
+
+| Search Strategy | Nodes Searched | Total Runtime |
+|---|---:|---:|
+| Natural Move Ordering | 516,000 | 36.73s |
+| Classical Heuristics | 68,227 | 4.90s |
+| Full Neural Ordering | 78,721 | 8.59s |
+| Root-Only Neural Ordering | 66,554 | 4.55s |
+
+*Results from 16 positions at depth 3, using two measured CPU runs after warm-up. All strategies used the same quiescence search and transposition table.*
+
+**Classical move-ordering optimizations reduced search runtime by 86.6% compared with natural move ordering.**
+
+The neural network produced more mixed results. Applying it throughout the search introduced enough inference overhead to make the engine slower. Restricting neural inference to the root position reduced aggregate runtime by 7.1% compared with optimized classical search, although the improvement was not consistent across positions.
+
+I also evaluated the strategies across 220 automated chess games. The results did not establish a clear playing-strength advantage for neural-assisted search.
+
+The biggest lesson was that reducing the number of positions searched doesn't necessarily make an engine faster. The cost of evaluating the neural network matters just as much as the search efficiency it provides.
+
+[Detailed Benchmarks and Results](docs/RESULTS.md)
+
+## System Architecture
+
+The engine combines a traditional chess search algorithm with an optional neural network for move ordering.
 
 ```mermaid
 flowchart LR
-    UI[Pygame] --> Game[Board, clock and opening book]
-    Game -->|Book miss| Worker[Search worker]
-    Worker --> Search[Iterative alpha-beta]
-    Bench[Benchmarks and paired games] --> Search
-    Search --> Order[Move ordering]
-    Order --> Classical[PV, captures, killers, history]
-    Order --> Policy[Optional legal policy logits]
-    Search --> TT[Transposition table]
-    Search --> Q[Quiescence]
-    Q --> Eval[Material and piece-square tables]
+    A["Chess Interface"] --> B{"Opening Book?"}
+    B -->|Yes| C["Book Move"]
+    B -->|No| D["Alpha-Beta Search"]
+    D --> E["Move Ordering"]
+    E --> F["Classical Heuristics"]
+    E -.-> G["Neural Policy"]
+    D --> H["Quiescence + Transposition Table"]
 ```
 
-## What the experiment found
+The chess engine uses `python-chess` for legal move generation and game rules. I implemented the search, evaluation, move ordering, and neural integration separately so that different strategies could be tested under the same conditions.
 
-At depth 3, all seven ordering strategies returned identical scores on 16 test positions. The table sums each position's median from two measured CPU runs after warm-up. All strategies used the same quiescence search, transposition table and classical evaluation. [Methodology and raw results](docs/RESULTS.md)
+The neural network predicts promising moves rather than directly evaluating board positions. Its predictions are used to prioritize which moves alpha-beta search explores first.
 
-| Ordering | Nodes | Search time | Policy calls |
-|---|---:|---:|---:|
-| Natural move order | 516,000 | 36.73 s | 0 |
-| Classical heuristics | 68,227 | 4.90 s | 0 |
-| Full policy | 78,721 | 8.59 s | 2,280 |
-| Root-only policy | 66,554 | 4.55 s | 16 |
+[Architecture Documentation](docs/ARCHITECTURE.md) · [Search Strategies](docs/AI_MODES.md)
 
-**Classical ordering cut total search time by 86.6% versus natural order.** Full policy took 75.1% longer than classical. Root-only reduced the total by 7.1% but finished faster on just 7 of 16 positions. In a 200-game pilot at 30 ms per move, full and root-only scored 51% and 49.5% against classical. Both paired uncertainty intervals included 50%. Classical remains the default.
+## Neural Network
 
-## Install and play
+The move-policy network was trained from scratch using a sample of the Lichess Stockfish evaluation database.
 
-Use Python 3.12 in a virtual environment. Activate it with `.\.venv\Scripts\Activate.ps1` in PowerShell or `source .venv/bin/activate` in a POSIX shell after the first command.
+| Component | Implementation |
+|---|---|
+| Framework | PyTorch |
+| Architecture | Residual Convolutional Neural Network |
+| Parameters | 2.25 million |
+| Input | 18 × 8 × 8 board representation |
+| Output | 1,968 possible chess moves |
+| Training Dataset | 250,000 evaluated positions |
+| Test Accuracy (Top-1) | 23.57% |
+
+The model uses legal-move masking to filter out invalid moves and produces move scores that can guide the search algorithm.
+
+Rather than assuming that the neural model would improve performance, I compared its predictions against classical move-ordering heuristics to understand when the additional computation was worthwhile.
+
+[Training Details](docs/TRAINING.md) · [Model Card](models/MODEL_CARD.md)
+
+## Installation
+
+Requires Python 3.12.
+
+Clone the repository:
+
+```bash
+git clone https://github.com/vincentrobrts/chess-engine-neural-minimax.git
+cd chess-engine-neural-minimax
+```
+
+Create a virtual environment:
 
 ```bash
 python -m venv .venv
+```
+
+Activate it using PowerShell:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+Or on macOS/Linux:
+
+```bash
+source .venv/bin/activate
+```
+
+Install dependencies and launch the game:
+
+```bash
 python -m pip install -r requirements.txt
 python main.py
 ```
 
-Choose White or Black. The board faces your side. Click a piece, then a highlighted destination. For promotion press Q, R, B or N, or Escape to cancel. Each player starts with ten minutes. Scroll over the move history to review earlier moves. Use the sidebar to switch modes between searches.
+The interface allows you to play as White or Black, switch between AI strategies, and play against the engine using standard chess rules.
 
-- **Minimax** (`minimax`, default) uses classical heuristics.
-- **Neural-Ordered Minimax** (`minimax_policy_ordered`) ranks legal moves with the included checkpoint.
-- **Random** (`random`) samples a legal move.
-- **Policy Proxy** (`minimax_nn`) and **Hybrid Proxy** (`minimax_hybrid`) are experimental leaf evaluations.
+## Testing and Benchmarking
 
-Every mode can follow one randomly selected matching opening line until deviation or exhaustion. The screenshot shows the actual Pygame renderer after three human moves and three book replies captured through SDL's headless driver.
-
-## Verify the engine
+Run the automated test suite:
 
 ```bash
 python -m unittest discover -s tests -v
-python -m compileall -q ai.py benchmark.py constants.py game.py main.py neural_eval.py opening_book.py ui.py engine evaluation benchmarks policy training tests
 ```
 
-The [CPU workflow](.github/workflows/ci.yml) exercises the checkpoint, game flow, special moves, search invariants, benchmarks and a paired match without fetching training data.
-
-## Search and training
-
-Alpha-beta skips branches once a reply proves that further exploration cannot improve the parent decision. Good ordering exposes those replies earlier. Neural inference adds work at every queried position, so even a smaller tree can take longer. Selective strategies restrict calls to the root, a prefix of the tree, or positions with enough depth and branching. [Architecture](docs/ARCHITECTURE.md) · [AI modes](docs/AI_MODES.md)
-
-The 2.25-million-parameter policy learned to predict the first move of Stockfish principal variations on a 250,000-position Lichess sample. The original test run recorded 23.57% top-1 legal accuracy. The network emits move logits. Classical evaluation supplies position scores in the ordering experiments. Install `requirements-train.txt` to reproduce the training pipeline. [Training](docs/TRAINING.md) · [Model card](models/MODEL_CARD.md)
-
-## Run headless experiments
+Compare classical and neural move ordering:
 
 ```bash
-python benchmark.py --depth 3 --runs 2 --strategy natural --strategy classical --strategy root --positions-file benchmarks/positions.jsonl --json depth.json
-python benchmark.py --time-ms 1000 --runs 1 --strategy classical --strategy full --reference-depth 3 --json timed.json
-python -m evaluation.tournament --pairs 2 --time-ms 100 --json matches.json
+python benchmark.py --depth 3 --runs 2 --strategy classical --strategy full --strategy root
 ```
 
-The original `--mode minimax --mode minimax_policy_ordered` interface is supported. For the original ordering and a static horizon use `--strategy natural --qdepth 0 --tt-size 0`. Reproduction commands for all charts and measured configurations are in [Results](docs/RESULTS.md).
+The repository also includes an automated tournament framework, benchmark datasets, and GitHub Actions checks.
 
-## Limitations
+Additional experiments and reproduction instructions are available in [Experimental Results](docs/RESULTS.md).
 
-The suite is small and wall-clock results vary with hardware and scheduling. The timed move-quality reference is the engine's own depth-3 search. The match pilot uses very short clocks and a draw cap. Playing strength against external engines and calibrated Elo remain unmeasured. The raw training database stays outside the repository.
+## Limitations and Future Work
 
-## License and Third-Party Assets
+While the classical search improvements produced substantial speedups, the neural model has not demonstrated a consistent performance or playing-strength advantage.
 
-The original source code and documentation in this repository are licensed
-under the MIT License. See [LICENSE](LICENSE).
+The current experiments use a relatively small position suite and short tournament time controls. Larger evaluations and comparisons against established chess engines would help determine whether selective neural inference provides a meaningful competitive advantage.
 
-Third-party assets retain their original licenses:
+Possible future improvements include model compression, faster inference, stronger evaluation functions, and additional search optimizations.
 
-- Chess opening data in `openings/` comes from
-  `lichess-org/chess-openings` and is released under CC0.
-- The Lichess Stockfish evaluation data used to train the included policy
-  checkpoint is released under CC0. Raw training data is not redistributed.
-- Chess piece images in `pieces/` are attributed to Colin M.L. Burnett's
-  Wikimedia Commons chess-piece set and licensed under CC BY-SA 3.0.
+## License
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attribution and
-license details.
+This project is licensed under the [MIT License](LICENSE).
+
+Chess opening data and Stockfish evaluation data are sourced from Lichess under CC0. Chess piece images are attributed to Colin M. L. Burnett under CC BY-SA 3.0.
+
+See [Third-Party Notices](THIRD_PARTY_NOTICES.md) for additional information.
