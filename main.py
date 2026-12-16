@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 
 import chess
 import pygame
 
+from ai import choose_move
 from constants import DEFAULT_AI_MODE, FPS, MINIMAX_DEPTH
 from game import ChessGame
 from ui import (
@@ -14,7 +16,10 @@ from ui import (
     create_window,
     draw_color_selection_screen,
     draw_screen,
+    get_ai_mode_selector_rect,
+    get_moves_panel_rect,
     load_piece_images,
+    move_history_visible_rows,
     mode_at_position,
     mouse_to_square,
 )
@@ -38,29 +43,57 @@ def choose_player_color(
                     return chess.BLACK
 
 
-def start_ai_search(game: ChessGame, ai_result: dict[str, chess.Move | None]) -> threading.Thread:
-    """
-    Run AI search on a background thread so the UI stays responsive while the
-    chess clock continues updating.
-    """
-    board_snapshot = game.board.copy(stack=True)
-    ai_mode = game.ai_mode
-    ai_depth = game.minimax_depth
-    think_time = game.get_ai_time_budget()
+def search_key(game: ChessGame) -> tuple:
+    return (
+        game.board.root().fen(), tuple(game.board.move_stack), game.board.fen(),
+        game.ai_mode, game.mode_revision, game.minimax_depth, game.human_color,
+    )
 
-    def worker() -> None:
-        search_game = ChessGame(ai_mode=ai_mode, human_color=game.human_color, minimax_depth=ai_depth)
-        search_game.board = board_snapshot
-        search_game.move_history_san = game.move_history_san[:]
-        search_game.opening_book = game.opening_book
-        search_game.active_opening = game.active_opening
-        search_game.opening_book_enabled = game.opening_book_enabled
-        search_game.opening_status = game.opening_status
-        ai_result["move"] = search_game.choose_ai_move(time_budget=think_time)
 
-    thread = threading.Thread(target=worker, daemon=True)
+class SearchThread(threading.Thread):
+    """Publish the result only after the UI has captured all mutable inputs."""
+
+    def __init__(self, game: ChessGame, result: dict[str, chess.Move | None]) -> None:
+        super().__init__(daemon=True)
+        self.key = search_key(game)
+        self.mode_revision = game.mode_revision
+        self.cancel = threading.Event()
+        self.error: str | None = None
+        self.result = result
+        self.result["move"] = None
+        self.board = game.board.copy(stack=True)
+        self.mode = game.ai_mode
+        self.depth = game.minimax_depth
+        self.budget = game.get_ai_time_budget()
+        self.book_move = game.opening_move()
+
+    def run(self) -> None:
+        try:
+            self.result["move"] = self.book_move or choose_move(
+                self.board, self.mode, self.depth, self.budget, cancel_event=self.cancel,
+            )
+        except Exception as exc:
+            self.error = repr(exc)
+            logging.exception("AI search failed")
+
+
+def start_ai_search(game: ChessGame, ai_result: dict[str, chess.Move | None]) -> SearchThread:
+    thread = SearchThread(game, ai_result)
     thread.start()
     return thread
+
+
+def finish_ai_search(game: ChessGame, worker: SearchThread) -> bool:
+    if worker.is_alive() or worker.cancel.is_set() or game.is_game_over or game.is_human_turn():
+        return False
+    if worker.key != search_key(game):
+        return False
+    move = worker.result.get("move")
+    if worker.error or move is None or move not in game.board.legal_moves:
+        game.search_error = worker.error or f"Invalid or missing AI move: {move}"
+        logging.error("%s", game.search_error)
+        return False
+    return game.apply_ai_move(move)
 
 
 def run_game(ai_mode: str = DEFAULT_AI_MODE, minimax_depth: int = MINIMAX_DEPTH) -> None:
@@ -74,8 +107,11 @@ def run_game(ai_mode: str = DEFAULT_AI_MODE, minimax_depth: int = MINIMAX_DEPTH)
 
     game = ChessGame(ai_mode=ai_mode, human_color=human_color, minimax_depth=minimax_depth)
     clock = pygame.time.Clock()
-    ai_thread: threading.Thread | None = None
+    ai_thread: SearchThread | None = None
     ai_result: dict[str, chess.Move | None] = {"move": None}
+    mode_selector_open = False
+    move_scroll_offset = 0
+    previous_move_count = 0
 
     running = True
     while running:
@@ -85,24 +121,48 @@ def run_game(ai_mode: str = DEFAULT_AI_MODE, minimax_depth: int = MINIMAX_DEPTH)
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
+            elif event.type == pygame.KEYDOWN and game.promotion_target is not None:
+                if event.key == pygame.K_ESCAPE:
+                    game.promotion_target = game.selected_square = None
+                elif event.key in (pygame.K_q, pygame.K_r, pygame.K_b, pygame.K_n):
+                    game.promote(chess.PIECE_SYMBOLS.index(chr(event.key)))
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and ai_thread is None:
-                selected_mode = mode_at_position(*event.pos)
-                if selected_mode is not None:
-                    game.set_ai_mode(selected_mode)
-                elif game.is_human_turn():
+                if mode_selector_open:
+                    selected_mode = mode_at_position(*event.pos)
+                    if selected_mode is not None:
+                        game.set_ai_mode(selected_mode)
+                    mode_selector_open = False
+                elif get_ai_mode_selector_rect().collidepoint(event.pos):
+                    mode_selector_open = True
+                elif game.is_human_turn() and game.promotion_target is None:
                     square = mouse_to_square(*event.pos, game.human_color)
                     if square is not None:
-                        game.handle_human_click(square)
+                        game.handle_human_click(square, choose_promotion=True)
+            elif event.type == pygame.MOUSEWHEEL and get_moves_panel_rect().collidepoint(pygame.mouse.get_pos()):
+                visible_rows = move_history_visible_rows(small_font)
+                max_offset = max(0, len(game.formatted_move_history()) - visible_rows)
+                move_scroll_offset = max(0, min(max_offset, move_scroll_offset + event.y))
 
-        if not game.is_game_over and not game.is_human_turn():
-            if ai_thread is None:
-                ai_result = {"move": None}
-                ai_thread = start_ai_search(game, ai_result)
-            elif not ai_thread.is_alive():
-                fallback_move = next(iter(game.board.legal_moves), None)
-                chosen_move = ai_result.get("move") or fallback_move
-                game.apply_ai_move(chosen_move)
+        if not running:
+            if ai_thread:
+                ai_thread.cancel.set()
+            break
+
+        if ai_thread:
+            if game.is_game_over or game.mode_revision != ai_thread.mode_revision:
+                ai_thread.cancel.set()
+            if not ai_thread.is_alive():
+                finish_ai_search(game, ai_thread)
                 ai_thread = None
+        elif not game.is_game_over and not game.is_human_turn() and not game.search_error:
+            mode_selector_open = False
+            ai_result = {"move": None}
+            ai_thread = start_ai_search(game, ai_result)
+
+        move_count = len(game.move_history_san)
+        if move_count != previous_move_count:
+            move_scroll_offset = 0
+            previous_move_count = move_count
 
         draw_screen(
             screen=screen,
@@ -111,7 +171,6 @@ def run_game(ai_mode: str = DEFAULT_AI_MODE, minimax_depth: int = MINIMAX_DEPTH)
             title_font=title_font,
             body_font=body_font,
             small_font=small_font,
-            status_text=game.status_text(ai_thinking=ai_thread is not None),
             turn_text=game.turn_indicator_text(ai_thinking=ai_thread is not None),
             opening_text=game.get_opening_text(),
             move_history_lines=game.formatted_move_history(),
@@ -120,6 +179,8 @@ def run_game(ai_mode: str = DEFAULT_AI_MODE, minimax_depth: int = MINIMAX_DEPTH)
             human_color=game.human_color,
             ai_mode=game.ai_mode,
             ai_thinking=ai_thread is not None,
+            mode_selector_open=mode_selector_open,
+            move_scroll_offset=move_scroll_offset,
             selected_square=game.selected_square,
             legal_targets=game.get_legal_targets(game.selected_square),
         )

@@ -70,6 +70,8 @@ def load_policy_checkpoint(
         )
 
     model_config = PolicyModelConfig(**checkpoint["model_config"])
+    if model_config.vocab_size != expected_size or model_config.input_planes != INPUT_PLANES:
+        raise ValueError("Checkpoint architecture disagrees with the vocabulary or board encoder.")
     model = ChessPolicyNet(model_config)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device)

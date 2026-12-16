@@ -42,8 +42,8 @@ Command:
 
 ```bash
 python -m training.prepare_data --data https://database.lichess.org/lichess_db_eval.jsonl.zst --output data/policy_dataset_smoke.jsonl --max-positions 5000 --max-records 100000 --min-depth 18 --seed 42
-python -m training.train_policy --data data/policy_dataset_smoke.jsonl --epochs 2 --batch-size 128 --learning-rate 3e-4 --weight-decay 1e-4 --device cpu --seed 42 --num-workers 0 --output models/lichess_policy_v1 --patience 3
-python -m training.evaluate_policy --data data/policy_dataset_smoke.jsonl --checkpoint models/lichess_policy_v1_best.pt --split test --batch-size 256 --device cpu --num-workers 0
+python -m training.train_policy --data data/policy_dataset_smoke.jsonl --epochs 2 --batch-size 128 --learning-rate 3e-4 --weight-decay 1e-4 --device cpu --seed 42 --num-workers 0 --output models/checkpoints/reproduction --patience 3
+python -m training.evaluate_policy --data data/policy_dataset_smoke.jsonl --checkpoint models/checkpoints/reproduction_best.pt --split test --batch-size 256 --device cpu --num-workers 0
 ```
 
 Measured smoke throughput:
@@ -80,8 +80,8 @@ Command:
 
 ```bash
 python -m training.prepare_data --data https://database.lichess.org/lichess_db_eval.jsonl.zst --output data/policy_dataset_250k.jsonl --max-positions 250000 --max-records 500000 --min-depth 18 --seed 42
-python -m training.train_policy --data data/policy_dataset_250k.jsonl --epochs 10 --batch-size 256 --learning-rate 3e-4 --weight-decay 1e-4 --device cpu --seed 42 --num-workers 0 --output models/lichess_policy_v1 --patience 3
-python -m training.evaluate_policy --data data/policy_dataset_250k.jsonl --checkpoint models/lichess_policy_v1_best.pt --split test --batch-size 256 --device cpu --num-workers 0
+python -m training.train_policy --data data/policy_dataset_250k.jsonl --epochs 10 --batch-size 256 --learning-rate 3e-4 --weight-decay 1e-4 --device cpu --seed 42 --num-workers 0 --output models/checkpoints/reproduction --patience 3
+python -m training.evaluate_policy --data data/policy_dataset_250k.jsonl --checkpoint models/checkpoints/reproduction_best.pt --split test --batch-size 256 --device cpu --num-workers 0
 ```
 
 Dataset manifest:
@@ -189,11 +189,13 @@ Checkpoint size: `9,014,078` bytes, about `8.6 MiB`
 
 Files: `neural_eval.py`, `policy/inference.py`, `ai.py`
 
-`minimax_policy_ordered` loads `models/lichess_policy_v1_best.pt`, encodes each unique searched position once, masks logits to legal moves, and sorts legal moves by policy logit before alpha-beta search. Inference uses `model.eval()` and `torch.inference_mode()`. Cache keys include piece placement, side to move, castling rights, and en-passant state.
+`minimax_policy_ordered` loads `models/lichess_policy_v1_best.pt`, encodes positions on logit-cache misses, masks logits to legal moves, and sorts legal moves by policy logit before alpha-beta search. Inference uses `model.eval()` and `torch.inference_mode()`. Cache keys include piece placement, side to move, castling rights, and en-passant state.
 
 Leaf evaluation remains `evaluate_classic_board()` from `ai.py`.
 
-## Search Benchmark
+## Historical pre-v2 search benchmark
+
+The figures below use the original natural ordering on commit `51d7c37`. For the upgraded baseline and strategy comparisons see [v2 results](RESULTS.md).
 
 Environment:
 

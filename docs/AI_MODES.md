@@ -1,6 +1,22 @@
 # AI Modes
 
-This document describes the chess AI modes implemented in the repository. It is based on the executable code, not on marketing claims.
+The five gameplay modes retain their public keys. Search experiments use a separate ordering setting.
+
+## Ordering strategies
+
+Use `python benchmark.py --strategy classical --strategy root --depth 3 --runs 2` or pass `config=SearchConfig("root")` to `choose_move_with_stats(board, "minimax", 3)`. All seven strategies use the same classical evaluator in this comparison.
+
+| Strategy | Positive-depth ordering |
+|---|---|
+| natural | python-chess generation order |
+| classical | Previous principal variation, table move, captures, promotions, killers and history |
+| full | Legal policy logits at every expanded node |
+| root | Policy at ply zero, classical below |
+| first | Policy while ply is below `--policy-plies` (default 2) |
+| adaptive | Policy with at least three plies remaining and at least 16 legal moves |
+| hybrid | Sum of classical and policy ranks, classical tie-break |
+
+Selective strategies use classical ordering outside their inference region. The adaptive thresholds target wider subtrees where an early cutoff can save more work. They are experimental. The ordering strategy `hybrid` and the gameplay mode `minimax_hybrid` have different evaluation behavior. See [search internals](ARCHITECTURE.md).
 
 ## Project Flow
 
@@ -9,10 +25,10 @@ The Pygame loop in `main.py` collects mouse input, updates clocks, starts AI sea
 An AI move follows this path:
 
 1. `main.py` starts `start_ai_search()` when it is the AI side's turn.
-2. `start_ai_search()` copies the current board and active AI mode into a worker thread.
-3. `ChessGame.choose_ai_move()` checks the opening book first.
-4. If the book does not return a move, `ai.choose_move()` selects a move using the configured mode.
-5. `main.py` applies the returned legal move to the live `ChessGame`.
+2. The UI asks `ChessGame.opening_move()` for a persistent book choice.
+3. The worker receives a full-history board snapshot and the selected settings.
+4. A book miss calls `ai.choose_move()` on the snapshot.
+5. The UI verifies snapshot identity, clock, turn and legality before applying the move.
 6. `ui.py` redraws the board, sidebar, move history, clocks, and mode selector.
 
 Mode changes are ignored while an AI search thread is active. The worker thread uses the mode snapshot captured before search starts.
@@ -45,17 +61,19 @@ Relevant files:
 
 ## Mode: Minimax
 
+This is the reliable default mode.
+
 Purpose:
 Use a classical handcrafted search and evaluation path.
 
 Search:
-Depth-limited minimax with alpha-beta pruning. Search is run with iterative deepening from depth 1 through the requested depth. The current code does not implement transposition tables or quiescence search.
+Depth-limited minimax with alpha-beta pruning. Search is run with iterative deepening from depth 1 through the requested depth. Classical ordering, a bounded transposition table and quiescence search are enabled by default.
 
 Evaluation:
 Leaf nodes use `evaluate_classic_board()`, which combines material values with piece-square tables. The king uses a middle-game table or endgame table based on a simple material rule.
 
 Time control:
-`ChessGame.get_ai_time_budget()` chooses a per-move budget from the active side's remaining clock. `ai.check_deadline()` raises `SearchTimeout` when the deadline is reached, and iterative deepening returns the best fully completed depth.
+`ChessGame.get_ai_time_budget()` chooses a per-move budget from the active side's remaining clock. `ai.check_deadline()` raises `SearchTimeout` when the deadline is reached, and iterative deepening returns the last completed result. Before depth one completes a timeout returns the first legal move.
 
 Neural network:
 No neural network is used.
@@ -71,17 +89,19 @@ Relevant files:
 
 ## Mode: Neural-Ordered Minimax
 
+This is the main neural-assisted public mode because the network changes move ordering without replacing the classical position evaluator.
+
 Purpose:
 Use the self-trained PyTorch move-policy model as a search-ordering prior while keeping minimax leaf evaluation purely classical.
 
 Search:
-The search algorithm is the same iterative-deepening alpha-beta minimax used by classical minimax. Standard minimax uses the legal move order provided by `python-chess`; this mode sorts legal moves by policy logits before search. Legal moves absent from the vocabulary are preserved and sorted after scored moves.
+The search algorithm is the same iterative-deepening alpha-beta minimax used by classical minimax. Standard minimax uses classical ordering. This mode sorts legal moves by policy logits before search. Legal moves absent from the vocabulary are preserved and sorted after scored moves.
 
 Evaluation:
 Leaf nodes use only `evaluate_classic_board()`, the same evaluator used by normal minimax. This mode does not call `evaluate_neural_proxy()`, does not add `confidence_score()`, and does not blend policy logits into the board score.
 
 Neural network:
-`NeuralMoveScorer` loads `models/lichess_policy_v1_best.pt`, validates the embedded vocabulary size/checksum, encodes the board once per unique position, masks to legal moves, and returns legal-move logits for ordering. If the checkpoint cannot load, move ordering falls back to normal legal move order and leaf evaluation remains classical.
+`NeuralMoveScorer` loads `models/lichess_policy_v1_best.pt`, validates the embedded vocabulary size/checksum, encodes the board on cache misses, masks to legal moves, and returns legal-move logits for ordering. If the checkpoint cannot load, move ordering falls back to classical ordering and leaf evaluation remains classical.
 
 Execution path:
 `legal moves -> policy logits -> legal-move sorting -> iterative deepening -> minimax -> classic leaf evaluation -> alpha-beta propagation -> best move`
@@ -95,6 +115,8 @@ Relevant files:
 - `models/lichess_policy_v1_best.pt`
 
 ## Mode: Policy-Proxy Minimax
+
+Status: experimental.
 
 Purpose:
 Keep the legacy experimental idea of using the move-policy model as a policy-derived scoring proxy inside minimax.
@@ -119,6 +141,8 @@ Relevant files:
 - `policy/`
 
 ## Mode: Hybrid Policy-Proxy
+
+Status: experimental. The blended score is conceptually exploratory because the neural component comes from a move-policy model rather than a trained position-value model; it should not be described as the strongest mode without separate strength evidence.
 
 Purpose:
 Blend the handcrafted evaluator with the policy-derived proxy.
@@ -171,4 +195,3 @@ Checkpoint:
 
 Important limitation:
 This is a move-policy model. It predicts promising moves for ordering and proxy experiments. It is not a neural board evaluator, value network, win-probability model, or mate-distance model.
-

@@ -37,6 +37,9 @@ class ChessGame:
         self.minimax_depth = minimax_depth
         self.human_color = human_color
         self.selected_square: int | None = None
+        self.promotion_target: int | None = None
+        self.search_error: str | None = None
+        self.mode_revision = 0
         self.last_move: chess.Move | None = None
         self.move_history_san: list[str] = []
 
@@ -61,6 +64,8 @@ class ChessGame:
         if ai_mode not in AI_MODES:
             raise ValueError(f"AI mode must be one of {set(AI_MODES)}")
         self.ai_mode = ai_mode
+        self.mode_revision += 1
+        self.search_error = None
 
     def update_clock(self) -> None:
         if self.is_game_over:
@@ -95,7 +100,7 @@ class ChessGame:
             if move.from_square == from_square
         ]
 
-    def handle_human_click(self, square: int) -> bool:
+    def handle_human_click(self, square: int, *, choose_promotion: bool = False) -> bool:
         if self.is_game_over or not self.is_human_turn():
             return False
 
@@ -115,9 +120,16 @@ class ChessGame:
             self.selected_square = None
             return False
 
-        self._push_recorded_move(chosen_move)
-        self.selected_square = None
-        return True
+        if chosen_move.promotion and choose_promotion:
+            self.promotion_target = square
+            return False
+        return self._push_recorded_move(chosen_move)
+
+    def promote(self, piece: int) -> bool:
+        if self.selected_square is None or self.promotion_target is None or not self.is_human_turn():
+            return False
+        move = chess.Move(self.selected_square, self.promotion_target, promotion=piece)
+        return move in self.board.legal_moves and self._push_recorded_move(move)
 
     def get_ai_time_budget(self) -> float:
         remaining_time = self.white_time if self.board.turn == WHITE else self.black_time
@@ -133,7 +145,7 @@ class ChessGame:
         if self.is_game_over or self.is_human_turn():
             return None
 
-        move = self._get_opening_book_move()
+        move = self.opening_move()
         if move is not None:
             return move
 
@@ -151,8 +163,7 @@ class ChessGame:
         if move is None or move not in self.board.legal_moves or self.is_game_over or self.is_human_turn():
             return False
 
-        self._push_recorded_move(move)
-        return True
+        return self._push_recorded_move(move)
 
     def status_text(self, ai_thinking: bool = False) -> str:
         if self.timeout_winner is not None:
@@ -186,8 +197,12 @@ class ChessGame:
             return f"{winner} wins by checkmate"
         if self.board.is_stalemate():
             return "Stalemate"
-        if self.board.is_insufficient_material():
+        if self.board.is_game_over():
             return "Draw"
+        if self.search_error:
+            return "AI failed. Choose a mode"
+        if self.promotion_target is not None:
+            return "Promote with Q, R, B or N"
 
         turn = "White" if self.board.turn == chess.WHITE else "Black"
         if ai_thinking and not self.is_human_turn():
@@ -219,8 +234,11 @@ class ChessGame:
             return basic_move
         return None
 
-    def _push_recorded_move(self, move: chess.Move) -> None:
+    def _push_recorded_move(self, move: chess.Move) -> bool:
         self.update_clock()
+        if self.is_game_over:
+            return False
+        self.promotion_target = self.selected_square = None
 
         san_move = self.board.san(move)
         self.move_history_san.append(san_move)
@@ -228,9 +246,10 @@ class ChessGame:
         self.board.push(move)
         self.turn_started_at = time.perf_counter()
         self._update_opening_status()
+        return True
 
-    def _get_opening_book_move(self) -> chess.Move | None:
-        if not self.opening_book_enabled:
+    def opening_move(self) -> chess.Move | None:
+        if self.is_game_over or self.is_human_turn() or not self.opening_book_enabled:
             return None
 
         if self.active_opening is None:
@@ -260,15 +279,15 @@ class ChessGame:
             return
 
         if not self.active_opening.matches_history(self.move_history_san):
-            self._disable_opening_book("Line was broken. Using normal AI.")
+            self._disable_opening_book("Line broken.")
             return
 
         if len(self.move_history_san) >= len(self.active_opening.san_moves):
-            self._disable_opening_book("Opening line finished. Using normal AI.")
+            self._disable_opening_book("Book finished.")
 
     def _disable_opening_book(self, reason: str) -> None:
         if self.active_opening is not None:
-            self.opening_status = f"{self.active_opening.name} ({self.active_opening.eco}) - {reason}"
+            self.opening_status = f"{reason} {self.active_opening.eco} · {self.active_opening.name}"
         else:
             self.opening_status = reason
 

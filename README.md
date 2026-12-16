@@ -1,149 +1,83 @@
-# Chess Engine with Neural-Assisted Minimax
+# Chess Engine v2
 
-A Python chess engine that combines alpha-beta minimax search with a
-self-trained PyTorch move-policy model for neural-assisted move ordering. The
-project includes interactive Human-vs-AI gameplay, TSV opening-book support,
-time-bounded iterative deepening, and a reproducible training and benchmark
-pipeline.
+A playable Python chess engine and a controlled experiment in alpha-beta search. Can a self-trained PyTorch policy help the engine find good moves faster than classical move ordering?
 
-Supported AI modes:
-- `random`: picks a random legal move
-- `minimax`: uses depth-limited minimax with alpha-beta pruning, material values, and piece-square tables
-- `minimax_policy_ordered`: uses the PyTorch move-policy model only to order legal moves before classical minimax search
-- `minimax_nn`: uses an experimental PyTorch move-policy model as a neural proxy inside minimax when the model is available
-- `minimax_hybrid`: blends handcrafted evaluation with the neural policy proxy
-- `opening book`: the AI will follow one randomly chosen TSV opening line when the played moves match it, then fall back to normal AI when the line ends or is broken
+![Pygame after 1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5, with White's knight selected](assets/gameplay.png)
 
-## Technologies
+```mermaid
+flowchart LR
+    UI[Pygame] --> Game[Board, clock and opening book]
+    Game -->|Book miss| Worker[Search worker]
+    Worker --> Search[Iterative alpha-beta]
+    Bench[Benchmarks and paired games] --> Search
+    Search --> Order[Move ordering]
+    Order --> Classical[PV, captures, killers, history]
+    Order --> Policy[Optional legal policy logits]
+    Search --> TT[Transposition table]
+    Search --> Q[Quiescence]
+    Q --> Eval[Material and piece-square tables]
+```
 
-- Python 3.10+
-- [python-chess](https://python-chess.readthedocs.io/)
-- [pygame](https://www.pygame.org/)
-- [PyTorch](https://pytorch.org/)
-- [NumPy](https://numpy.org/)
+## What the experiment found
 
-## File Structure
+At depth 3, all seven ordering strategies returned identical scores on 16 test positions. The table sums each position's median from two measured CPU runs after warm-up. All strategies used the same quiescence search, transposition table and classical evaluation. [Methodology and raw results](docs/RESULTS.md)
 
-- `main.py` - game loop and app entry point
-- `game.py` - game state coordination and move handling
-- `ai.py` - random AI and minimax AI logic
-- `benchmark.py` - fixed-position search diagnostics
-- `neural_eval.py` - PyTorch model loading, board encoding reuse, and neural move scoring
-- `policy/` - move vocabulary, board encoder, policy model, checkpoint loading, and inference
-- `training/` - Lichess eval data preparation, policy training, and model evaluation scripts
-- `opening_book.py` - TSV opening-book loading and opening selection
-- `ui.py` - board drawing, piece rendering, and click mapping
-- `constants.py` - shared settings (colors, dimensions, defaults)
-- `docs/AI_MODES.md` - technical explanation of each AI mode
-- `docs/TRAINING.md` - reproducible training pipeline and measured smoke/full-run results
-- `models/` - self-trained policy checkpoint and model card
-- `openings/` - local TSV opening database files
-- `requirements.txt` - project dependencies
+| Ordering | Nodes | Search time | Policy calls |
+|---|---:|---:|---:|
+| Natural move order | 516,000 | 36.73 s | 0 |
+| Classical heuristics | 68,227 | 4.90 s | 0 |
+| Full policy | 78,721 | 8.59 s | 2,280 |
+| Root-only policy | 66,554 | 4.55 s | 16 |
 
-## Installation
+**Classical ordering cut total search time by 86.6% versus natural order.** Full policy took 75.1% longer than classical. Root-only reduced the total by 7.1% but finished faster on just 7 of 16 positions. In a 200-game pilot at 30 ms per move, full and root-only scored 51% and 49.5% against classical. Both paired uncertainty intervals included 50%. Classical remains the default.
 
-1. Create and activate a virtual environment (recommended).
-2. Install dependencies:
+## Install and play
+
+Use Python 3.12 in a virtual environment. Activate it with `.\.venv\Scripts\Activate.ps1` in PowerShell or `source .venv/bin/activate` in a POSIX shell after the first command.
 
 ```bash
 python -m venv .venv
-pip install -r requirements.txt
-```
-
-## Run the Game
-
-```bash
+python -m pip install -r requirements.txt
 python main.py
 ```
 
-At startup, the game lets you choose whether to play White or Black.
-The board is automatically oriented from the human player's perspective.
-Each side also has a 10-minute chess clock that runs only on its own turn.
-Use the AI mode selector in the sidebar to switch modes during a game. Mode changes are disabled while the AI is thinking.
+Choose White or Black. The board faces your side. Click a piece, then a highlighted destination. For promotion press Q, R, B or N, or Escape to cancel. Each player starts with ten minutes. Scroll over the move history to review earlier moves. Use the sidebar to switch modes between searches.
 
-## Benchmarking
+- **Minimax** (`minimax`, default) uses classical heuristics.
+- **Neural-Ordered Minimax** (`minimax_policy_ordered`) ranks legal moves with the included checkpoint.
+- **Random** (`random`) samples a legal move.
+- **Policy Proxy** (`minimax_nn`) and **Hybrid Proxy** (`minimax_hybrid`) are experimental leaf evaluations.
 
-Run fixed-position search benchmarks without opening the Pygame GUI:
+Every mode can follow one randomly selected matching opening line until deviation or exhaustion. The screenshot shows the actual Pygame renderer after three human moves and three book replies captured through SDL's headless driver.
 
-```bash
-python benchmark.py
-python benchmark.py --depth 3 --runs 5
-python benchmark.py --mode minimax --mode minimax_policy_ordered
-python benchmark.py --mode minimax --mode minimax_policy_ordered --time-ms 1000
-```
-
-The benchmark performs one warm-up run and then repeated measured runs for each
-fixed FEN position. It reports every measured runtime, mean/median runtime,
-standard deviation, selected move, score, nodes searched, leaf nodes,
-alpha-beta cutoffs, nodes per second, completed depth, timeout status, neural
-forward-pass count, and Minimax vs Neural-Ordered Minimax node-reduction
-percentages.
-
-On one local CPU-only run at fixed depth 3, Neural-Ordered Minimax reduced
-median alpha-beta node expansion by 54.7% across five built-in benchmark
-positions and 35.4% across 25 held-out test positions while preserving
-identical minimax scores. The held-out result was position-dependent, including
-one regression in node count, and CPU runtime was slower overall; this is not
-evidence of stronger chess play or a general runtime improvement.
-
-## Tests
+## Verify the engine
 
 ```bash
-python -m py_compile ai.py benchmark.py constants.py game.py main.py neural_eval.py opening_book.py ui.py tests/test_engine_behavior.py tests/test_policy_components.py
 python -m unittest discover -s tests -v
-python -c "import main; print('main import ok')"
+python -m compileall -q ai.py benchmark.py constants.py game.py main.py neural_eval.py opening_book.py ui.py engine evaluation benchmarks policy training tests
 ```
 
-## Training
+The [CPU workflow](.github/workflows/ci.yml) exercises the checkpoint, game flow, special moves, search invariants, benchmarks and a paired match without fetching training data.
 
-The current policy checkpoint was trained from scratch from a bounded sample of
-the official Lichess Stockfish evaluation database. The pipeline streams the
-compressed source, samples positions deterministically, uses the first move of
-Stockfish's principal variation as the policy target, and stores dataset
-provenance in a manifest.
+## Search and training
+
+Alpha-beta skips branches once a reply proves that further exploration cannot improve the parent decision. Good ordering exposes those replies earlier. Neural inference adds work at every queried position, so even a smaller tree can take longer. Selective strategies restrict calls to the root, a prefix of the tree, or positions with enough depth and branching. [Architecture](docs/ARCHITECTURE.md) · [AI modes](docs/AI_MODES.md)
+
+The 2.25-million-parameter policy learned to predict the first move of Stockfish principal variations on a 250,000-position Lichess sample. The original test run recorded 23.57% top-1 legal accuracy. The network emits move logits. Classical evaluation supplies position scores in the ordering experiments. Install `requirements-train.txt` to reproduce the training pipeline. [Training](docs/TRAINING.md) · [Model card](models/MODEL_CARD.md)
+
+## Run headless experiments
 
 ```bash
-pip install -r requirements-train.txt
-python -m training.prepare_data --output data/policy_dataset_250k.jsonl --max-positions 250000 --max-records 500000 --min-depth 18 --seed 42
-python -m training.train_policy --data data/policy_dataset_250k.jsonl --epochs 10 --batch-size 256 --learning-rate 3e-4 --weight-decay 1e-4 --device auto --seed 42 --num-workers 0 --output models/lichess_policy_v1 --patience 3
-python -m training.evaluate_policy --data data/policy_dataset_250k.jsonl --checkpoint models/lichess_policy_v1_best.pt --split test
+python benchmark.py --depth 3 --runs 2 --strategy natural --strategy classical --strategy root --positions-file benchmarks/positions.jsonl --json depth.json
+python benchmark.py --time-ms 1000 --runs 1 --strategy classical --strategy full --reference-depth 3 --json timed.json
+python -m evaluation.tournament --pairs 2 --time-ms 100 --json matches.json
 ```
 
-## AI Modes
-
-- **Random AI**: easier opponent, useful for testing and demoing flow.
-- **Minimax AI**: classic handcrafted evaluation only.
-- **Neural-Ordered Minimax**: uses the PyTorch move-policy network for move ordering only; leaf evaluation remains the same material + piece-square-table evaluator used by Minimax.
-- **Policy-Proxy Minimax**: uses the move-prediction network to score legal moves and build a lightweight policy-derived proxy for leaf evaluation when PyTorch and the model files are available.
-- **Hybrid Policy-Proxy**: combines handcrafted evaluation with the policy-derived proxy.
-- **Opening book behavior**: when the position matches one of the TSV opening lines, the AI chooses one matching line at random and follows it. If the human deviates from that line, or if the line runs out of moves, the AI returns to its normal move selection.
-- **Time management**: AI search uses iterative deepening plus a per-move time budget based on remaining clock time, so it always returns the best fully searched move before the deadline.
-
-See [`docs/AI_MODES.md`](docs/AI_MODES.md) for the detailed algorithm and neural-network audit.
-
-To adjust minimax strength/speed tradeoff, edit `MINIMAX_DEPTH` in `constants.py`.
-Higher depth increases the search horizon and may improve move quality, but it
-costs more computation.
-
-## Design Notes
-
-- `python-chess` handles legal move generation, turn order, and game-over rules.
-- The opening book is intentionally simple: it reads SAN moves from the TSV files and uses prefix matching against the moves played in the current game.
-- The minimax evaluation stays interview-friendly: it uses classic material values and piece-square tables instead of more advanced engine heuristics.
-- The PyTorch model is a move-policy model, not a true value network, so the engine uses it as a policy-based proxy and for move ordering.
-- Standard minimax currently uses the legal move order provided by `python-chess`; Neural-Ordered Minimax sorts those legal moves by policy logits before alpha-beta search.
-- The clock and search are connected: the UI keeps updating while the AI thinks, and the AI stops search cleanly when its time budget is almost exhausted.
-- UI and game logic are separated to keep code easy to explain.
-- AI logic is isolated in `ai.py` so strategy changes do not affect UI code.
-- Scope is intentionally minimal to stay readable and practical.
+The original `--mode minimax --mode minimax_policy_ordered` interface is supported. For the original ordering and a static horizon use `--strategy natural --qdepth 0 --tt-size 0`. Reproduction commands for all charts and measured configurations are in [Results](docs/RESULTS.md).
 
 ## Limitations
 
-- The engine is not benchmarked against Stockfish and does not claim an Elo rating.
-- Node-reduction benchmarks should not be described as stronger chess play unless separate strength testing supports that claim.
-- Legal move generation is handled by `python-chess`; this project focuses on UI, game flow, search, evaluation, and model integration.
-- The repository includes a reproducible policy-training pipeline, but raw Lichess data and large processed datasets are intentionally not committed.
-- The neural model is a move-policy model, not a scalar value evaluator.
+The suite is small and wall-clock results vary with hardware and scheduling. The timed move-quality reference is the engine's own depth-3 search. The match pilot uses very short clocks and a draw cap. Playing strength against external engines and calibrated Elo remain unmeasured. The raw training database stays outside the repository.
 
 ## License and Third-Party Assets
 

@@ -56,7 +56,8 @@ class OpeningBook:
     @staticmethod
     def san_to_move(board: chess.Board, san: str) -> chess.Move | None:
         try:
-            return board.parse_san(san)
+            move = board.parse_san(san)
+            return move if move in board.legal_moves else None
         except ValueError:
             return None
 

@@ -1,0 +1,28 @@
+name: CPU checks
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SDL_VIDEODRIVER: dummy
+      SDL_AUDIODRIVER: dummy
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install -r requirements-train.txt
+      - run: python -m compileall -q ai.py benchmark.py constants.py game.py main.py neural_eval.py opening_book.py ui.py engine evaluation benchmarks policy training tests
+      - run: python -m unittest discover -s tests -v
+      - run: python -c "import main, training.train_policy, training.evaluate_policy"
+      - run: python benchmark.py --mode minimax --depth 1 --runs 1 --no-warmup --max-positions 1
+      - run: python benchmark.py --strategy classical --strategy root --depth 2 --runs 2 --max-positions 1 --json smoke.json
+      - run: python benchmark.py --strategy full --time-ms 100 --runs 1 --max-positions 1 --no-warmup
+      - run: python -m evaluation.tournament --pairs 1 --challenger root --time-ms 25 --max-plies 4 --json match.json

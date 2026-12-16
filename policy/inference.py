@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
+import pickle
+import time
 
 import chess
 import numpy as np
 
-from policy.encoding import encode_board, position_key
+from engine.transposition import position_id
+from policy.encoding import encode_board
 from policy.vocab import MoveVocabulary, get_move_vocabulary
 
 try:
@@ -22,10 +26,13 @@ if torch is not None:
 class PolicyMoveScorer:
     """Load a project-owned move-policy checkpoint and score legal moves."""
 
-    def __init__(self, checkpoint_path: str | Path, device: str = "cpu") -> None:
+    def __init__(self, checkpoint_path: str | Path, device: str = "cpu", cache_size: int = 2048) -> None:
         self.available = False
-        self.forward_pass_count = 0
-        self._logit_cache: dict[str, np.ndarray] = {}
+        started = time.perf_counter()
+        self.load_ms = 0.0
+        self.reset_forward_pass_count()
+        self.cache_size = max(0, cache_size)
+        self._logit_cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
         self._load_error: str | None = None
         self.vocabulary: MoveVocabulary = get_move_vocabulary()
 
@@ -44,8 +51,16 @@ class PolicyMoveScorer:
                 vocabulary=self.vocabulary,
             )
             self.available = True
-        except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+        except (RuntimeError, ValueError, OSError, EOFError, KeyError, TypeError,
+                AttributeError, pickle.UnpicklingError) as exc:
             self._load_error = f"Could not load policy checkpoint: {exc}"
+
+        finally:
+            self.load_ms = (time.perf_counter() - started) * 1000
+
+    @property
+    def cache_bytes(self) -> int:
+        return sum(array.nbytes for array in self._logit_cache.values())
 
     @property
     def load_error(self) -> str | None:
@@ -56,6 +71,9 @@ class PolicyMoveScorer:
 
     def reset_forward_pass_count(self) -> None:
         self.forward_pass_count = 0
+        self.cache_hits = 0
+        self.forward_ms = 0.0
+        self.inference_ms = 0.0
 
     def best_legal_move(self, board: chess.Board) -> chess.Move | None:
         scored_moves = self.score_legal_moves(board)
@@ -90,28 +108,35 @@ class PolicyMoveScorer:
         if not self.available:
             return {}
 
+        started = time.perf_counter()
         logits = self._get_logits(board)
         legal_scores: dict[chess.Move, float] = {}
         for move in board.legal_moves:
             move_id = self.vocabulary.move_to_id.get(move.uci())
             if move_id is not None:
                 legal_scores[move] = float(logits[move_id])
+        self.inference_ms += (time.perf_counter() - started) * 1000
         return legal_scores
 
     def _get_logits(self, board: chess.Board) -> np.ndarray:
-        cache_key = position_key(board)
+        cache_key = position_id(board)
         cached = self._logit_cache.get(cache_key)
         if cached is not None:
+            self.cache_hits += 1
+            self._logit_cache.move_to_end(cache_key)
             return cached
 
         matrix = encode_board(board)
         input_tensor = torch.from_numpy(matrix).unsqueeze(0).to(self.device)
+        started = time.perf_counter()
         with torch.inference_mode():
             logits = self.model(input_tensor).squeeze(0).detach().cpu().numpy()
 
+        self.forward_ms += (time.perf_counter() - started) * 1000
         self.forward_pass_count += 1
-        if len(self._logit_cache) > 20000:
-            self._logit_cache.clear()
-        self._logit_cache[cache_key] = logits
+        if self.cache_size:
+            if len(self._logit_cache) >= self.cache_size:
+                self._logit_cache.popitem(last=False)
+            self._logit_cache[cache_key] = logits
         return logits
 

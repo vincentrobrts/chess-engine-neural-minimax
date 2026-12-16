@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import chess
 
-PROJECT_NAME = "CHESS_AI_MINIMAX_PROJECT"
+PROJECT_NAME = "Chess Engine"
 
 BOARD_SIZE = 640
 SIDEBAR_WIDTH = 280
@@ -41,12 +41,6 @@ AI_MODE_MINIMAX_NN = "minimax_nn"
 AI_MODE_MINIMAX_HYBRID = "minimax_hybrid"
 
 AI_MODES = {
-    AI_MODE_RANDOM: AIModeConfig(
-        key=AI_MODE_RANDOM,
-        label="Random",
-        evaluation_mode=None,
-        uses_neural=False,
-    ),
     AI_MODE_MINIMAX: AIModeConfig(
         key=AI_MODE_MINIMAX,
         label="Minimax",
@@ -60,16 +54,22 @@ AI_MODES = {
         uses_neural=True,
         order_with_neural=True,
     ),
+    AI_MODE_RANDOM: AIModeConfig(
+        key=AI_MODE_RANDOM,
+        label="Random",
+        evaluation_mode=None,
+        uses_neural=False,
+    ),
     AI_MODE_MINIMAX_NN: AIModeConfig(
         key=AI_MODE_MINIMAX_NN,
-        label="Policy-Proxy Minimax",
+        label="Policy Proxy (Experimental)",
         evaluation_mode="neural",
         uses_neural=True,
         order_with_neural=True,
     ),
     AI_MODE_MINIMAX_HYBRID: AIModeConfig(
         key=AI_MODE_MINIMAX_HYBRID,
-        label="Hybrid Policy-Proxy",
+        label="Hybrid Proxy (Experimental)",
         evaluation_mode="hybrid",
         uses_neural=True,
         order_with_neural=True,

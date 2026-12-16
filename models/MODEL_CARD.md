@@ -80,7 +80,11 @@ Held-out test metrics:
 | Random legal top-1 baseline | 0.0633 |
 | Random legal MRR baseline | 0.1813 |
 
-## Search Benchmark Summary
+## Search integration in v2
+
+The distributed checkpoint SHA-256 is `dfdf807b7810d5e70be0646b5ddcdcbc66bec44b8c30615661b262e3676d623c`. The v2 study reuses these weights across full, selective and rank-blended ordering. Checkpoint validation checks the architecture dimensions, vocabulary checksum and state dictionary. See [v2 measurements](../docs/RESULTS.md).
+
+## Historical pre-v2 search benchmark
 
 Compared with classical minimax at fixed depth 3, `minimax_policy_ordered` preserved identical minimax scores in the tested positions but produced mixed performance:
 
@@ -94,7 +98,7 @@ This supports a narrow claim that neural ordering can reduce alpha-beta node exp
 ## Intended Use
 
 - Rank legal moves for alpha-beta move ordering.
-- Run as an optional policy prior; if the checkpoint cannot load, the engine falls back to normal legal move ordering.
+- Run as an optional policy prior; if the checkpoint cannot load, the engine falls back to classical ordering.
 
 ## Limitations
 

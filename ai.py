@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import random
+from threading import Event
 import time
 
 import chess
 
 from constants import AI_MODE_RANDOM, AI_MODES, HYBRID_NEURAL_WEIGHT, TIME_BUFFER_SECONDS
+from engine.neural_strategy import NEURAL, STRATEGIES, blend, use_policy
+from engine.ordering import MoveOrdering
+from engine.quiescence import tactical_moves
+from engine.transposition import Bound, Entry, MATE, TranspositionTable, adjust_mate, table_key
 from neural_eval import get_neural_scorer
 
 PIECE_VALUES = {
@@ -106,6 +112,30 @@ PIECE_SQUARE_TABLES = {
 }
 
 
+@dataclass(frozen=True)
+class SearchConfig:
+    ordering: str = "classical"
+    qdepth: int = 3
+    tt_size: int = 32768
+    policy_plies: int = 2
+
+    def __post_init__(self) -> None:
+        if self.ordering not in STRATEGIES:
+            raise ValueError(f"Unknown ordering strategy: {self.ordering}")
+        if self.policy_plies < 1:
+            raise ValueError("Policy plies must be positive")
+        if not 0 <= self.qdepth <= 32 or self.tt_size < 0:
+            raise ValueError("Invalid quiescence depth or table size")
+
+
+class SearchState:
+    def __init__(self, config: SearchConfig):
+        self.config = config
+        self.ordering = MoveOrdering()
+        self.table = TranspositionTable(config.tt_size) if config.tt_size else None
+        self.previous_pv: list[chess.Move] = []
+
+
 class SearchTimeout(Exception):
     """Raised when iterative deepening runs out of time."""
 
@@ -115,6 +145,8 @@ class SearchStats:
     """Measurement data collected for one AI search."""
 
     nodes: int = 0
+    qnodes: int = 0
+    tt_hits: int = 0
     leaf_nodes: int = 0
     cutoffs: int = 0
     depth_completed: int = 0
@@ -122,7 +154,14 @@ class SearchStats:
     elapsed_ms: float = 0.0
     nodes_per_second: float = 0.0
     neural_forward_passes: int = 0
+    inference_ms: float = 0.0
+    forward_ms: float = 0.0
+    cache_hits: int = 0
+    cache_bytes: int = 0
+    policy_error: str | None = None
     timed_out: bool = False
+    cancelled: bool = False
+    cancel_event: Event | None = None
     mode: str = ""
     requested_depth: int = 0
     selected_move: str | None = None
@@ -143,9 +182,19 @@ def choose_move(
     mode: str,
     depth: int = 2,
     time_limit_seconds: float | None = None,
+    *,
+    cancel_event: Event | None = None,
+    config: SearchConfig | None = None,
 ) -> chess.Move | None:
     """Return one legal move for the active side based on the selected AI mode."""
-    return choose_move_with_stats(board, mode, depth, time_limit_seconds).move
+    result = choose_move_with_stats(
+        board, mode, depth, time_limit_seconds, cancel_event=cancel_event, config=config,
+    )
+    if result.stats.timed_out and not result.stats.depth_completed:
+        logging.warning("Search timed out before depth 1. Returning %s", result.move)
+    if result.stats.policy_error:
+        logging.warning("Classical fallback: %s", result.stats.policy_error)
+    return result.move
 
 
 def choose_move_with_stats(
@@ -153,23 +202,31 @@ def choose_move_with_stats(
     mode: str,
     depth: int = 2,
     time_limit_seconds: float | None = None,
+    *,
+    cancel_event: Event | None = None,
+    config: SearchConfig | None = None,
 ) -> SearchResult:
     """Return an AI move plus search diagnostics for benchmarking."""
     start_time = time.perf_counter()
-    stats = SearchStats(mode=mode, requested_depth=depth)
+    stats = SearchStats(mode=mode, requested_depth=depth, cancel_event=cancel_event)
+    if board.is_game_over():
+        return finalize_search_result(None, evaluate_board(board), stats, start_time)
     legal_moves = list(board.legal_moves)
-    if not legal_moves:
+    if cancel_event and cancel_event.is_set():
+        stats.cancelled = True
         return finalize_search_result(None, None, stats, start_time)
 
     if mode == AI_MODE_RANDOM:
         return finalize_search_result(random.choice(legal_moves), None, stats, start_time)
 
     mode_config = AI_MODES.get(mode)
-    neural_scorer = prepare_neural_scorer(mode)
+    if config is None:
+        config = SearchConfig("full" if mode_config and mode_config.order_with_neural else "classical")
+    neural_scorer = prepare_neural_scorer(mode, config.ordering)
     evaluation_mode = get_evaluation_mode(mode)
     deadline = None
     if time_limit_seconds is not None:
-        deadline = time.perf_counter() + max(0.0, time_limit_seconds - TIME_BUFFER_SECONDS)
+        deadline = start_time + max(0.0, time_limit_seconds - min(TIME_BUFFER_SECONDS, time_limit_seconds * 0.05))
 
     score, move = iterative_deepening_search_with_stats(
         board=board,
@@ -177,14 +234,18 @@ def choose_move_with_stats(
         evaluation_mode=evaluation_mode,
         deadline=deadline,
         stats=stats,
-        use_neural_ordering=bool(mode_config and mode_config.order_with_neural),
+        config=config,
     )
     return finalize_search_result(move, score, stats, start_time, neural_scorer)
 
 
-def prepare_neural_scorer(mode: str):
+def prepare_neural_scorer(mode: str, ordering: str | None = None):
     config = AI_MODES.get(mode)
-    if not config or not config.uses_neural:
+    if not config:
+        return None
+    if ordering is None:
+        ordering = "full" if config.order_with_neural else "classical"
+    if ordering not in NEURAL and config.evaluation_mode == "classic":
         return None
 
     scorer = get_neural_scorer()
@@ -205,6 +266,11 @@ def finalize_search_result(
     stats.nodes_per_second = stats.nodes / elapsed_seconds if elapsed_seconds > 0 else 0.0
     if neural_scorer is not None:
         stats.neural_forward_passes = neural_scorer.forward_pass_count
+        stats.policy_error = neural_scorer.load_error
+        stats.forward_ms = getattr(neural_scorer, "forward_ms", 0.0)
+        stats.inference_ms = getattr(neural_scorer, "inference_ms", 0.0)
+        stats.cache_hits = getattr(neural_scorer, "cache_hits", 0)
+        stats.cache_bytes = getattr(neural_scorer, "cache_bytes", 0)
     stats.selected_move = move.uci() if move is not None else None
     stats.score = score
     return SearchResult(move=move, score=score, stats=stats)
@@ -237,15 +303,17 @@ def iterative_deepening_search_with_stats(
     deadline: float | None,
     stats: SearchStats,
     use_neural_ordering: bool | None = None,
+    config: SearchConfig | None = None,
 ) -> tuple[float | None, chess.Move | None]:
     """Search depth 1, 2, 3... and keep the deepest fully completed result."""
     if use_neural_ordering is None:
         use_neural_ordering = evaluation_mode != "classic"
 
     legal_moves = list(board.legal_moves)
-    if not legal_moves:
-        return None, None
+    if board.is_game_over():
+        return evaluate_board(board), None
 
+    state = SearchState(config or SearchConfig('full' if use_neural_ordering else 'classical'))
     fallback_move = legal_moves[0]
     best_move = fallback_move
     best_score: float | None = None
@@ -262,12 +330,17 @@ def iterative_deepening_search_with_stats(
                 evaluation_mode=evaluation_mode,
                 deadline=deadline,
                 stats=stats,
-                use_neural_ordering=use_neural_ordering,
+                state=state,
             )
+            check_deadline(deadline, stats)
         except SearchTimeout:
+            if stats.cancel_event and stats.cancel_event.is_set():
+                stats.cancelled = True
+                return None, None
             stats.timed_out = True
             break
 
+        state.previous_pv = state.ordering.pv.get(0, [])
         stats.depth_completed = depth
         if move is not None:
             best_move = move
@@ -297,11 +370,16 @@ def evaluate_board(board: chess.Board, mode: str = "classic") -> float:
     - neural: policy-network proxy score
     - hybrid: weighted blend of classic and neural
     """
-    if board.is_checkmate():
-        return -100000 if board.turn == chess.WHITE else 100000
-    if board.is_stalemate() or board.is_insufficient_material():
-        return 0
+    outcome = board.outcome(claim_draw=False)
+    if outcome is not None:
+        if outcome.winner is None:
+            return 0
+        return MATE if outcome.winner else -MATE
 
+    return evaluate_nonterminal(board, mode)
+
+
+def evaluate_nonterminal(board: chess.Board, mode: str) -> float:
     classic_score = evaluate_classic_board(board)
     if mode == "classic":
         return classic_score
@@ -345,8 +423,12 @@ def evaluate_neural_proxy(board: chess.Board, fallback_score: int) -> float:
         return fallback_score
 
     board.push(best_move)
-    rollout_score = evaluate_classic_board(board)
-    board.pop()
+    try:
+        if board.is_game_over():
+            return evaluate_board(board)
+        rollout_score = evaluate_classic_board(board)
+    finally:
+        board.pop()
 
     return rollout_score + scorer.confidence_score(board)
 
@@ -393,88 +475,116 @@ def minimax(
     stats: SearchStats | None = None,
     use_neural_ordering: bool | None = None,
     ply: int = 0,
+    state: SearchState | None = None,
+    on_pv: bool = True,
 ) -> tuple[float, chess.Move | None]:
-    """Depth-limited minimax with alpha-beta pruning and deadline checks."""
-    if use_neural_ordering is None:
-        use_neural_ordering = evaluation_mode != "classic"
+    """Fail-soft alpha-beta. Depth zero starts the bounded tactical search."""
+    if state is None:
+        if use_neural_ordering is None:
+            use_neural_ordering = evaluation_mode != "classic"
+        state = SearchState(SearchConfig("full" if use_neural_ordering else "classical"))
+    if stats is None:
+        stats = SearchStats()
+    check_deadline(deadline, stats)
+    config = state.config
+    stats.nodes += 1
+    stats.max_depth_reached = max(stats.max_depth_reached, ply)
+    state.ordering.pv[ply] = []
+    outcome = board.outcome(claim_draw=False)
+    if outcome is not None:
+        stats.leaf_nodes += 1
+        if outcome.winner is None:
+            return 0, None
+        return (MATE - ply if outcome.winner else ply - MATE), None
 
-    check_deadline(deadline)
-    if stats is not None:
-        stats.nodes += 1
-        stats.max_depth_reached = max(stats.max_depth_reached, ply)
-
-    if depth == 0 or board.is_game_over():
-        if stats is not None:
-            stats.leaf_nodes += 1
-        return evaluate_board(board, evaluation_mode), None
-
-    legal_moves = list(board.legal_moves)
-    legal_moves = order_moves(board, legal_moves, use_neural_ordering)
+    original_alpha, original_beta = alpha, beta
+    best = -float("inf") if maximizing_player else float("inf")
     best_move = None
+    preferred = None
+    key = None
+    if depth <= 0:
+        in_check = board.is_check()
+        # At the limit allow one final layer of evasions, even quiet ones.
+        if not config.qdepth or -depth > config.qdepth or (-depth == config.qdepth and not in_check):
+            stats.leaf_nodes += 1
+            return evaluate_nonterminal(board, evaluation_mode), None
+        stats.qnodes += 1
+        if not in_check:
+            best = evaluate_nonterminal(board, evaluation_mode)
+            if maximizing_player:
+                alpha = max(alpha, best)
+            else:
+                beta = min(beta, best)
+            if alpha >= beta:
+                stats.cutoffs += 1
+                stats.leaf_nodes += 1
+                return best, None
+        moves = tactical_moves(board, in_check)
+        if not moves:
+            stats.leaf_nodes += 1
+            return best, None
+        moves = state.ordering.rank(board, moves, ply)
+    else:
+        if state.table:
+            key = table_key(board, depth + config.qdepth + 1)
+            entry = state.table.get(key)
+            if entry:
+                cached = entry.probe(depth, ply, alpha, beta)
+                if cached is not None:
+                    stats.tt_hits += 1
+                    state.ordering.pv[ply] = [entry.move]
+                    return cached, entry.move
+                preferred = entry.move
+        if on_pv and ply < len(state.previous_pv):
+            preferred = state.previous_pv[ply]
+        moves = list(board.legal_moves)
+        use_neural = use_policy(config.ordering, ply, depth, len(moves), config.policy_plies)
+        if use_neural and get_neural_scorer().available:
+            policy_moves = order_moves(board, moves, True)
+            if config.ordering == "hybrid":
+                moves = blend(state.ordering.rank(board, moves, ply, preferred), policy_moves)
+            else:
+                moves = policy_moves
+        elif config.ordering != "natural":
+            moves = state.ordering.rank(board, moves, ply, preferred)
 
-    if maximizing_player:
-        max_eval = -float("inf")
-        for move in legal_moves:
-            check_deadline(deadline)
-            board.push(move)
-            try:
-                evaluation, _ = minimax(
-                    board,
-                    depth - 1,
-                    alpha,
-                    beta,
-                    False,
-                    evaluation_mode,
-                    deadline,
-                    stats=stats,
-                    use_neural_ordering=use_neural_ordering,
-                    ply=ply + 1,
-                )
-            finally:
-                board.pop()
-
-            if evaluation > max_eval:
-                max_eval = evaluation
-                best_move = move
-            alpha = max(alpha, evaluation)
-            if beta <= alpha:
-                if stats is not None:
-                    stats.cutoffs += 1
-                break
-        return max_eval, best_move
-
-    min_eval = float("inf")
-    for move in legal_moves:
-        check_deadline(deadline)
+    for move in moves:
+        check_deadline(deadline, stats)
         board.push(move)
         try:
-            evaluation, _ = minimax(
-                board,
-                depth - 1,
-                alpha,
-                beta,
-                True,
-                evaluation_mode,
-                deadline,
-                stats=stats,
-                use_neural_ordering=use_neural_ordering,
-                ply=ply + 1,
+            score, _ = minimax(
+                board, depth - 1, alpha, beta, not maximizing_player, evaluation_mode,
+                deadline, stats=stats, ply=ply + 1, state=state,
+                on_pv=on_pv and move == preferred,
             )
         finally:
             board.pop()
-
-        if evaluation < min_eval:
-            min_eval = evaluation
-            best_move = move
-        beta = min(beta, evaluation)
-        if beta <= alpha:
-            if stats is not None:
-                stats.cutoffs += 1
+        if (score > best if maximizing_player else score < best):
+            best, best_move = score, move
+            state.ordering.pv[ply] = [move] + state.ordering.pv[ply + 1]
+        if maximizing_player:
+            alpha = max(alpha, best)
+        else:
+            beta = min(beta, best)
+        if alpha >= beta:
+            stats.cutoffs += 1
+            if depth > 0 and config.ordering not in ("natural", "full"):
+                state.ordering.cutoff(board, move, ply, depth)
             break
-    return min_eval, best_move
+
+    if key is not None and state.table and best_move is not None:
+        bound = Bound.EXACT
+        if best <= original_alpha:
+            bound = Bound.UPPER
+        elif best >= original_beta:
+            bound = Bound.LOWER
+        state.table.put(key, Entry(depth, best_move, adjust_mate(best, ply), bound))
+    return best, best_move
 
 
-def check_deadline(deadline: float | None) -> None:
+def check_deadline(deadline: float | None, stats: SearchStats | None = None) -> None:
+    if stats and stats.cancel_event and stats.cancel_event.is_set():
+        raise SearchTimeout
     if deadline is not None and time.perf_counter() >= deadline:
         raise SearchTimeout
 
