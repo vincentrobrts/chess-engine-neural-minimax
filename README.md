@@ -4,7 +4,7 @@
 
 A chess engine I built to explore the intersection of traditional search algorithms and machine learning. I wanted to see whether a neural network trained to predict strong chess moves could improve the efficiency of classical alpha-beta search.
 
-The project includes a playable chess interface, a custom-trained neural network, several search optimizations, and a benchmarking framework for comparing different approaches.
+The project includes a playable chess interface, a custom-trained neural network, search optimizations, and a benchmarking framework for comparing different approaches.
 
 ![Chess Engine Gameplay](assets/gameplay.png)
 
@@ -12,38 +12,55 @@ The project includes a playable chess interface, a custom-trained neural network
 
 - **Chess AI:** Iterative-deepening minimax with alpha-beta pruning, transposition tables, quiescence search, and move-ordering heuristics.
 - **Neural Network:** A 2.25-million-parameter residual CNN trained on 250,000 Stockfish-evaluated chess positions using PyTorch.
-- **Multiple AI Strategies:** Seven configurable move-ordering strategies, including classical, neural-assisted, and hybrid approaches.
-- **Playable Interface:** A Pygame chess application with an opening book, chess clocks, move history, and multiple difficulty modes.
-- **Performance Evaluation:** Automated benchmarks, 220 simulated engine games, and 37 regression tests.
+- **Search Strategies:** Seven configurable move-ordering approaches, including classical, neural-assisted, and hybrid methods.
+- **Playable Interface:** A Pygame application with opening-book support, chess clocks, move history, and multiple AI modes.
+- **Evaluation:** Reproducible benchmarks, 220 automated engine-vs-engine games, and external playing-strength testing against Stockfish 19.
 
 ## Performance
 
-One of the main goals was to determine whether neural-assisted move ordering could outperform traditional chess search heuristics.
+The main goal was to determine whether neural-assisted move ordering could outperform traditional chess search heuristics.
 
-I compared several strategies using the same evaluation function, search depth, and benchmark positions.
+I compared several search strategies using the same evaluation function, search depth, and benchmark positions.
 
 | Search Strategy | Nodes Searched | Total Runtime |
 |---|---:|---:|
-| Natural Move Ordering | 516,000 | 36.73s |
-| Classical Heuristics | 68,227 | 4.90s |
-| Full Neural Ordering | 78,721 | 8.59s |
-| Root-Only Neural Ordering | 66,554 | 4.55s |
+| Natural Move Ordering | 516,000 | 36.73 s |
+| Classical Heuristics | 68,227 | 4.90 s |
+| Full Neural Ordering | 78,721 | 8.59 s |
+| Root-Only Neural Ordering | 66,554 | 4.55 s |
 
-*Results from 16 positions at depth 3, using two measured CPU runs after warm-up. All strategies used the same quiescence search and transposition table.*
+*Results across 16 positions at depth 3, using two measured CPU runs after warm-up. All strategies used the same quiescence search and transposition table.*
 
-**Classical move-ordering optimizations reduced search runtime by 86.6% compared with natural move ordering.**
+**Classical move-ordering optimizations reduced aggregate search runtime by 86.6% compared with natural move ordering.**
 
-The neural network produced more mixed results. Applying it throughout the search introduced enough inference overhead to make the engine slower. Restricting neural inference to the root position reduced aggregate runtime by 7.1% compared with optimized classical search, although the improvement was not consistent across positions.
+The neural network produced more mixed results. Applying it throughout the search introduced enough inference overhead to make the engine slower. Restricting neural inference to the root position reduced aggregate runtime by 7.1% compared with optimized classical search, although the improvement was not consistent across individual positions.
 
-I also evaluated the strategies across 220 automated chess games. The results did not establish a clear playing-strength advantage for neural-assisted search.
+I also evaluated the strategies across 220 automated chess games. These experiments did not establish a clear playing-strength advantage for neural-assisted search.
 
-The biggest lesson was that reducing the number of positions searched doesn't necessarily make an engine faster. The cost of evaluating the neural network matters just as much as the search efficiency it provides.
+The main takeaway was that reducing the number of positions searched doesn't necessarily make an engine faster. The computational cost of neural inference must be considered alongside the pruning improvements it provides.
 
 [Detailed Benchmarks and Results](docs/RESULTS.md)
 
+### Playing Strength
+
+To measure how well the engine plays against an independent opponent, I tested the optimized classical engine against Stockfish 19 at several strength-limited settings.
+
+| Stockfish UCI Elo | Wins | Draws | Losses | Score |
+|---|---:|---:|---:|---:|
+| 1350 | 15 | 5 | 0 | 87.5% |
+| 1600 | 6 | 0 | 14 | 30.0% |
+| 1900 | 2 | 0 | 18 | 10.0% |
+| **Total** | **23** | **5** | **32** | **42.5%** |
+
+Across 60 games at 250 ms per move, the engine achieved a **preliminary estimated playing strength of 1,540 Stockfish-calibrated Elo**, with a 95% opening-bootstrap interval of **1,473–1,605**.
+
+The experiment used paired openings with reversed colors and a logistic Elo estimator. Soft time budgets were used, and timing overruns were recorded rather than treated as forfeits.
+
+This rating is specific to Stockfish 19's `UCI_Elo` scale and the testing conditions. It is not directly comparable to official FIDE, USCF, or online chess ratings, and the interval does not account for all calibration or timing uncertainty.
+
 ## System Architecture
 
-The engine combines a traditional chess search algorithm with an optional neural network for move ordering.
+The engine combines traditional chess search with an optional neural network that prioritizes promising moves.
 
 ```mermaid
 flowchart LR
@@ -56,9 +73,9 @@ flowchart LR
     D --> H["Quiescence + Transposition Table"]
 ```
 
-The chess engine uses `python-chess` for legal move generation and game rules. I implemented the search, evaluation, move ordering, and neural integration separately so that different strategies could be tested under the same conditions.
+The engine uses `python-chess` for legal move generation and game rules. I implemented the search algorithm, position evaluation, move-ordering heuristics, and neural integration as separate components so that different strategies could be evaluated under consistent conditions.
 
-The neural network predicts promising moves rather than directly evaluating board positions. Its predictions are used to prioritize which moves alpha-beta search explores first.
+The neural network predicts promising moves rather than directly evaluating board positions. Its predictions are used to influence the order in which alpha-beta search explores legal moves.
 
 [Architecture Documentation](docs/ARCHITECTURE.md) · [Search Strategies](docs/AI_MODES.md)
 
@@ -72,13 +89,13 @@ The move-policy network was trained from scratch using a sample of the Lichess S
 | Architecture | Residual Convolutional Neural Network |
 | Parameters | 2.25 million |
 | Input | 18 × 8 × 8 board representation |
-| Output | 1,968 possible chess moves |
+| Output | 1,968 move classes |
 | Training Dataset | 250,000 evaluated positions |
 | Test Accuracy (Top-1) | 23.57% |
 
-The model uses legal-move masking to filter out invalid moves and produces move scores that can guide the search algorithm.
+The model produces move logits, with legal-move masking used to exclude invalid moves during inference.
 
-Rather than assuming that the neural model would improve performance, I compared its predictions against classical move-ordering heuristics to understand when the additional computation was worthwhile.
+Rather than assuming the neural model would improve the engine, I compared its predictions against classical move-ordering heuristics to understand when the additional computation was worthwhile.
 
 [Training Details](docs/TRAINING.md) · [Model Card](models/MODEL_CARD.md)
 
@@ -136,15 +153,17 @@ python benchmark.py --depth 3 --runs 2 --strategy classical --strategy full --st
 
 The repository also includes an automated tournament framework, benchmark datasets, and GitHub Actions checks.
 
-Additional experiments and reproduction instructions are available in [Experimental Results](docs/RESULTS.md).
+The external Stockfish rating experiment uses a separate gauntlet runner with paired openings, JSON results, and PGN exports. Reproduction details are documented in the experimental results report.
+
+[Experimental Results](docs/RESULTS.md)
 
 ## Limitations and Future Work
 
-While the classical search improvements produced substantial speedups, the neural model has not demonstrated a consistent performance or playing-strength advantage.
+While classical move-ordering improvements produced substantial speedups, the neural model has not demonstrated a consistent search-speed or playing-strength advantage over optimized classical heuristics.
 
-The current experiments use a relatively small position suite and short tournament time controls. Larger evaluations and comparisons against established chess engines would help determine whether selective neural inference provides a meaningful competitive advantage.
+The fixed-depth benchmark uses a relatively small position suite, and the tournament experiments involve short time controls. The preliminary Stockfish-calibrated rating also depends on the opponent's strength-limiting implementation, hardware, and timing conditions.
 
-Possible future improvements include model compression, faster inference, stronger evaluation functions, and additional search optimizations.
+Possible future improvements include neural model compression, faster inference, stronger position evaluation, and larger independent playing-strength experiments.
 
 ## License
 
